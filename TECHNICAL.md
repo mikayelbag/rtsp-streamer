@@ -6,7 +6,7 @@ written so that a junior engineer with no video-streaming background can
 follow along. The user-facing overview (quick start, config reference) lives
 in [`README.md`](README.md); this file is the "why and how" companion.
 
-Version covered: **2.12.1**.
+Version covered: **2.13.0**.
 
 ---
 
@@ -158,7 +158,8 @@ Three layers merge, most specific wins, applied in this order:
 ```
 
 The mergeable keys are `SETTING_KEYS = (copies, shift_frames, fps, size,
-bitrate_kbps, probe, force_reencode, mini, concat, camera_grade)`. A **blank value means "don't
+bitrate_kbps, probe, force_reencode, mini, concat, camera_grade, probe_idle,
+codec)`. A **blank value means "don't
 override"** — `apply_section()` skips empty strings, so a `[video:x]` section
 can override one key without restating the rest.
 
@@ -279,6 +280,8 @@ force_reencode = true        → transcode ("forced")
 fps / size / bitrate ≠ keep  → transcode (the change requires re-encoding)
 ffprobe can't read it        → transcode ("unreadable")
 codec not h264/hevc          → transcode (not RTSP-friendly as-is)
+codec = h264|h265, source in
+the other one                → transcode ("to=…")
 broken reference chain       → transcode ("broken", always — see below)
 source has B-frames          → transcode ("bframes") with camera_grade=true,
                                else as-is + warning (camera realism, below)
@@ -286,6 +289,18 @@ keyframes > 2×KEYINT apart   → transcode ("gop") with camera_grade=true,
                                else as-is + warning (camera realism, below)
 otherwise                    → direct (or remux: -c copy, lossless, fast)
 ```
+
+**Output codec (2.13.0).** Every encode goes through `venc_args(codec)`:
+libx264 + `X264_PARAMS`, or libx265 + `X265_PARAMS` (same camera-grade
+contract, plus `open-gop=0` so every keyframe is an IDR and `-forced-idr 1`
+so the rotation cut points are IDRs too). `enc_codec()` picks it: the forced
+`codec`, else the source's own when h264/hevc, else h264. Build stamps record
+the artifact's actual codec (`ffprobe` at stamp time); `is_fresh(codec=…)`
+rebuilds an artifact whose stamp disagrees, and the direct-serving sidecar
+records the source codec so a forced `codec` change re-decides it. Forced
+codecs also tag the play file name (`clip__h265.ts`), so `keep` and forced
+builds never share a cache entry. The probe feeder gets `--codec` /
+`--x265-params` and encodes in the same codec as its content.
 
 If even the remux fails (some AVIs carry no usable timestamps — ffmpeg says
 `first pts and dts value must be set`), it falls back to a transcode, which

@@ -69,7 +69,7 @@ class TestFolderAndStem(unittest.TestCase):
 class TestTranscodedName(unittest.TestCase):
     def setts(self, **kw):
         s = {"size": "keep", "fps": "keep", "bitrate_kbps": "keep",
-             "force_reencode": False}
+             "force_reencode": False, "codec": "keep"}
         s.update(kw)
         return s
 
@@ -82,6 +82,12 @@ class TestTranscodedName(unittest.TestCase):
             "clip", self.setts(size="1280x720", fps="25", bitrate_kbps="2000",
                                force_reencode=True))
         self.assertEqual(name, "clip__r1280x720_f25_b2000k_enc.ts")
+
+    def test_forced_codec_tagged(self):
+        self.assertEqual(streamer.transcoded_name("clip", self.setts(codec="hevc")),
+                         "clip__h265.ts")
+        self.assertEqual(streamer.transcoded_name("clip", self.setts(codec="h264")),
+                         "clip__h264.ts")
 
     def test_distinct_settings_distinct_names(self):
         a = streamer.transcoded_name("clip", self.setts(size="1280x720"))
@@ -276,7 +282,8 @@ class TestDirect(unittest.TestCase):
         self.ts = os.path.join(self.dir.name, "src.ts")
         with open(self.src, "wb") as f:
             f.write(b"s")
-        self.setts = {"force_reencode": False, "camera_grade": False}
+        self.setts = {"force_reencode": False, "camera_grade": False,
+                      "codec": "keep"}
 
     def test_no_sidecar_undecided(self):
         self.assertIsNone(streamer._direct_cached(self.ts, self.src, self.setts))
@@ -599,7 +606,7 @@ class TestBrokenChain(unittest.TestCase):
 class TestNeedsTranscode(unittest.TestCase):
     def setts(self, **kw):
         s = {"force_reencode": False, "fps": "keep", "size": "keep",
-             "bitrate_kbps": "keep", "camera_grade": False}
+             "bitrate_kbps": "keep", "camera_grade": False, "codec": "keep"}
         s.update(kw)
         return s
 
@@ -620,6 +627,22 @@ class TestNeedsTranscode(unittest.TestCase):
         self.assertEqual(sorted(reasons),
                          sorted(["forced", "fps", "size", "bitrate"]))
 
+    def test_keep_serves_hevc_as_is(self):
+        info = ("hevc", 1920, 1080, 30.0, 0)
+        reasons, _ = streamer.needs_transcode("x", self.setts(), info)
+        self.assertEqual(reasons, [])
+
+    def test_forced_codec_mismatch_forces(self):
+        info = ("h264", 1920, 1080, 30.0, 0)
+        reasons, _ = streamer.needs_transcode("x", self.setts(codec="hevc"), info)
+        self.assertEqual(reasons, ["to=hevc"])
+        self.assertEqual(streamer._reason_text(reasons), "to H.265")
+
+    def test_forced_codec_match_no_encode(self):
+        info = ("hevc", 1920, 1080, 30.0, 0)
+        reasons, _ = streamer.needs_transcode("x", self.setts(codec="hevc"), info)
+        self.assertEqual(reasons, [])
+
     def test_bframes_warn_by_default(self):
         info = ("h264", 1920, 1080, 30.0, 2)
         reasons, warns = streamer.needs_transcode("x", self.setts(), info)
@@ -632,6 +655,48 @@ class TestNeedsTranscode(unittest.TestCase):
             "x", self.setts(camera_grade=True), info)
         self.assertEqual(reasons, ["bframes"])
         self.assertEqual(warns, [])
+
+
+class TestCodec(unittest.TestCase):
+    def test_config_values_normalised(self):
+        cfg = make_cfg("[streamer]\ncodec = H265\n[folder:a]\ncodec = h264\n")
+        self.assertEqual(streamer.settings_for(cfg, "x", "c")["codec"], "hevc")
+        self.assertEqual(streamer.settings_for(cfg, "a", "c")["codec"], "h264")
+        self.assertEqual(streamer.settings_for(make_cfg("[streamer]\n"),
+                                               "x", "c")["codec"], "keep")
+
+    def test_bad_value_rejected(self):
+        with self.assertRaises(SystemExit):
+            streamer.validate_config(make_cfg("[streamer]\ncodec = vp9\n"))
+
+    def test_enc_codec(self):
+        keep = {"codec": "keep"}
+        self.assertEqual(streamer.enc_codec(keep, "hevc"), "hevc")
+        self.assertEqual(streamer.enc_codec(keep, "h264"), "h264")
+        self.assertEqual(streamer.enc_codec(keep, "mpeg4"), "h264")
+        self.assertEqual(streamer.enc_codec({"codec": "hevc"}, "h264"), "hevc")
+        self.assertEqual(streamer.enc_codec({"codec": "h264"}, "hevc"), "h264")
+
+    def test_venc_args(self):
+        self.assertIn("libx264", streamer.venc_args("h264"))
+        a = streamer.venc_args("hevc")
+        self.assertIn("libx265", a)
+        self.assertIn(streamer.X265_PARAMS, a)
+        self.assertIn("open-gop=0", streamer.X265_PARAMS)
+
+    def test_direct_decision_dropped_on_codec_mismatch(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, ts = os.path.join(d, "s.mp4"), os.path.join(d, "s.ts")
+            with open(src, "wb") as f:
+                f.write(b"s")
+            streamer._write_direct(ts, src, [], "h264")
+            base = {"force_reencode": False, "camera_grade": False}
+            self.assertEqual(streamer._direct_cached(
+                ts, src, dict(base, codec="keep")), [])
+            self.assertEqual(streamer._direct_cached(
+                ts, src, dict(base, codec="h264")), [])
+            self.assertIsNone(streamer._direct_cached(
+                ts, src, dict(base, codec="hevc")))
 
 
 class TestKeyint(unittest.TestCase):

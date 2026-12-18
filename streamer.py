@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RTSP streamer 2.12.1
+RTSP streamer 2.13.0
 
 Serves every video found under the videos folder as a looping live RTSP
 stream. For each stream this is the equivalent of:
@@ -79,7 +79,7 @@ import traceback
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "2.12.1"
+VERSION = "2.13.0"
 SIGNAL_FILE = "start"       # touch workspace/start to fire armed probe streams
 PORT_FILE = ".port"         # bound RTSP port, written for the Docker healthcheck
 X264_PRESET = "veryfast"
@@ -103,6 +103,7 @@ X264_PRESET = "veryfast"
 X264_REF = 4
 KEYINT = None               # set by _set_keyint below; config key `keyint`
 X264_PARAMS = None
+X265_PARAMS = None          # same camera-grade contract for `codec = h265`
 
 
 def _set_keyint(n):
@@ -110,10 +111,16 @@ def _set_keyint(n):
     an IDR, so worst-case wait for a picture after connect = keyint/fps (plus
     the client's own probing). 60 @ 30 fps = camera-typical 2 s; 30 halves
     the join wait at a slightly higher bitrate on re-encoded streams."""
-    global KEYINT, X264_PARAMS
+    global KEYINT, X264_PARAMS, X265_PARAMS
     KEYINT = n
     X264_PARAMS = ("keyint={0}:min-keyint={0}:scenecut=0:bframes=0:"
                    "ref={1}:repeat-headers=1").format(n, X264_REF)
+    # x265 defaults to open GOP (CRA keyframes): closed GOP keeps every
+    # keyframe an IDR, so loop wraps, rotation joins and gated joins all
+    # start clean exactly as with x264.
+    X265_PARAMS = ("keyint={0}:min-keyint={0}:scenecut=0:bframes=0:"
+                   "ref={1}:repeat-headers=1:open-gop=0:log-level=error"
+                   ).format(n, X264_REF)
 
 
 _set_keyint(60)
@@ -125,6 +132,9 @@ CONCAT_DEFAULT_SIZE = "1920x1080"   # concat normalisation targets used when
 CONCAT_DEFAULT_FPS = "30"           # the folder's size/fps are left at "keep"
 MANIFEST_NAME = "manifest.txt"      # index -> source map (mini & concat folders)
 ALLOWED_CODECS = {"h264", "hevc"}
+# `codec` config values -> ffprobe codec names. keep = serve the source's own
+# codec (h264/hevc; anything else re-encodes to h264); h264/h265 = force it.
+CODEC_NAMES = {"keep": "keep", "h264": "h264", "h265": "hevc", "hevc": "hevc"}
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v")
 RESTART_BACKOFF_START = 2.0
 RESTART_BACKOFF_MAX = 30.0
@@ -191,8 +201,12 @@ def _reason_text(reasons):
     """needs_transcode() reasons as a short human phrase for the loader."""
     out = []
     for r in reasons:
-        t = ("codec " + r.split("=", 1)[1] if r.startswith("codec=")
-             else REASON_TEXT.get(r, r))
+        if r.startswith("codec="):
+            t = "codec " + r.split("=", 1)[1]
+        elif r.startswith("to="):
+            t = "to " + ("H.265" if r.endswith("hevc") else "H.264")
+        else:
+            t = REASON_TEXT.get(r, r)
         if t not in out:
             out.append(t)
     return ", ".join(out)
@@ -241,7 +255,8 @@ def _ffmpeg(cmd, out_dur=0.0):
 # ---------------------------------------------------------------- config ----
 
 SETTING_KEYS = ("copies", "shift_frames", "fps", "size", "bitrate_kbps", "probe",
-                "force_reencode", "mini", "concat", "camera_grade", "probe_idle")
+                "force_reencode", "mini", "concat", "camera_grade", "probe_idle",
+                "codec")
 PROBE_IDLE = ("black", "frame")
 
 BOOL_KEYS = ("probe", "force_reencode", "mini", "concat", "camera_grade")
@@ -298,6 +313,9 @@ def validate_config(cfg):
             elif key == "probe_idle":
                 if v.lower() not in PROBE_IDLE:
                     err = "must be 'black' or 'frame'"
+            elif key == "codec":
+                if v.lower() not in CODEC_NAMES:
+                    err = "must be 'keep', 'h264' or 'h265'"
             elif key == "bitrate_kbps":
                 if v.lower() != "keep" and not re.fullmatch(r"\d+", v):
                     err = "must be 'keep' or an integer (kbps)"
@@ -334,6 +352,8 @@ def apply_section(cfg, sec, s):
             s[key] = int(v)
         elif key in BOOL_KEYS:
             s[key] = v.lower() in ("1", "true", "yes", "on")
+        elif key == "codec":
+            s[key] = CODEC_NAMES[v.lower()]
         else:
             s[key] = v.lower()
 
@@ -357,6 +377,8 @@ def settings_for(cfg, folder, stem):
         # probe streams before a fire: "black", or "frame" = the clip's first
         # frame frozen, and after each pass its last frame frozen
         "probe_idle": "black",
+        # output codec: "keep" (the source's), "h264" or "hevc" (h265)
+        "codec": "keep",
     }
     apply_section(cfg, "streamer", s)
     apply_section(cfg, "folder:{}".format(folder), s)
@@ -442,6 +464,8 @@ def needs_transcode(path, setts, info):
     elif info[0] not in ALLOWED_CODECS:
         reasons.append("codec={}".format(info[0]))
     else:
+        if setts["codec"] != "keep" and info[0] != setts["codec"]:
+            reasons.append("to={}".format(setts["codec"]))
         # a broken reference chain re-encodes regardless of camera_grade —
         # it isn't a realism nuance, it derails hardware decoders (see
         # _broken_chain); only checked when nothing else forces an encode
@@ -574,6 +598,25 @@ def _grade_warnings(path):
     return warns
 
 
+def enc_codec(setts, src_codec):
+    """The codec an encode of a src_codec source produces under `setts`:
+    the forced one, else the source's own when it is h264/hevc, else h264."""
+    if setts["codec"] != "keep":
+        return setts["codec"]
+    return "hevc" if src_codec == "hevc" else "h264"
+
+
+def venc_args(codec):
+    """ffmpeg video-encoder arguments for one camera-grade encode in `codec`
+    ("h264" or "hevc"). -forced-idr makes libx265 code -force_key_frames
+    (the rotation cut points) as IDRs, not plain I-frames."""
+    if codec == "hevc":
+        return ["-c:v", "libx265", "-preset", X264_PRESET, "-forced-idr", "1",
+                "-x265-params", X265_PARAMS]
+    return ["-c:v", "libx264", "-preset", X264_PRESET,
+            "-x264-params", X264_PARAMS]
+
+
 def transcoded_name(stem, setts):
     tags = []
     if setts["size"] != "keep":
@@ -584,6 +627,8 @@ def transcoded_name(stem, setts):
         tags.append("b{}k".format(setts["bitrate_kbps"]))
     if setts["force_reencode"]:
         tags.append("enc")
+    if setts["codec"] != "keep":
+        tags.append("h265" if setts["codec"] == "hevc" else "h264")
     return "{}__{}.ts".format(stem, "_".join(tags)) if tags else "{}.ts".format(stem)
 
 
@@ -631,7 +676,9 @@ def _stamp(dst, warn=None, extra=None):
     realism issues (B-frames / long GOP) in the file — reused for the URL
     banner marker on cached runs, and it makes the artifact stale the moment
     camera_grade is switched back to true."""
-    meta = {"version": VERSION, "keyint": KEYINT, "x264": X264_PARAMS}
+    info = ffprobe_info(dst)
+    meta = {"version": VERSION, "keyint": KEYINT, "x264": X264_PARAMS,
+            "x265": X265_PARAMS, "codec": info[0] if info else ""}
     if warn:
         meta["warn"] = warn
     if extra:
@@ -660,6 +707,8 @@ def _stamp_stale(meta):
         return "keyint changed ({} -> {})".format(meta.get("keyint"), KEYINT)
     if meta.get("x264") != X264_PARAMS:
         return "encoder settings changed"
+    if meta.get("codec") == "hevc" and meta.get("x265") != X265_PARAMS:
+        return "encoder settings changed"
     return None
 
 
@@ -669,7 +718,7 @@ def _commit(tmp, dst):
     _stamp(dst)
 
 
-def is_fresh(dst, src, setts, check_grade=True):
+def is_fresh(dst, src, setts, check_grade=True, codec=None):
     """The one cache-validity check for every prepared artifact.
 
     Fresh = not force_reencode, dst exists and is at least as new as src, and
@@ -684,6 +733,10 @@ def is_fresh(dst, src, setts, check_grade=True):
     check_grade=False is for artifacts derived by pure stream-copy from an
     already-verified file (forward rotations): their grade is inherited, so
     an unstamped one is stamped on the mtime check alone.
+
+    codec ("h264"/"hevc"), when given, is the codec the artifact must be in:
+    a stamp recording another one (a `codec` config change) rebuilds it.
+    Stamps from before 2.13.0 carry no codec; every encode then was h264.
     """
     if setts["force_reencode"]:
         return False
@@ -695,6 +748,8 @@ def is_fresh(dst, src, setts, check_grade=True):
     meta = _read_stamp(dst)
     if meta is not None:
         why = _stamp_stale(meta)
+        if not why and codec and meta.get("codec", "h264") != codec:
+            why = "codec changed ({} -> {})".format(meta.get("codec", "h264"), codec)
         if why:
             log("{}, rebuilding: {}".format(why, dst))
             return False
@@ -702,6 +757,10 @@ def is_fresh(dst, src, setts, check_grade=True):
             log("camera_grade now enforced, rebuilding as-is artifact: {}".format(dst))
             return False
         return True
+    if codec:
+        info = ffprobe_info(dst)
+        if not info or info[0] != codec:
+            return False                    # unstamped, wrong codec -> rebuild
     if not check_grade:
         _stamp(dst)
         return True
@@ -727,9 +786,7 @@ def transcode(src, dst, setts, info):
 
     vf = "fps={},scale={}:{},format=yuv420p".format(fps, w, h)
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-           "-i", src, "-vf", vf,
-           "-c:v", "libx264", "-preset", X264_PRESET,
-           "-x264-params", X264_PARAMS]
+           "-i", src, "-vf", vf] + venc_args(enc_codec(setts, (info or ("",))[0]))
     if setts["bitrate_kbps"] != "keep":
         kb = int(setts["bitrate_kbps"])
         cmd += ["-b:v", "{}k".format(kb), "-maxrate", "{}k".format(kb),
@@ -786,8 +843,8 @@ def _keyframe_times(path):
     return sorted(times)
 
 
-def _full_reencode(src, dst, kf_frames):
-    """Re-encode the whole video to uniform libx264 with forced IDRs at the
+def _full_reencode(src, dst, kf_frames, codec="h264"):
+    """Re-encode the whole video to one uniform encode with forced IDRs at the
     cut frames — the rotation body build_forward() splits with stream-copies.
 
     A time-based `-force_key_frames` rounds off by a frame, so the IDRs are
@@ -803,10 +860,7 @@ def _full_reencode(src, dst, kf_frames):
     """
     tmp = _tmp_for(dst)
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-           "-i", src,
-           "-c:v", "libx264", "-preset", X264_PRESET,
-           "-x264-params", X264_PARAMS,
-           "-pix_fmt", "yuv420p", "-an"]
+           "-i", src] + venc_args(codec) + ["-pix_fmt", "yuv420p", "-an"]
     if kf_frames:
         cmd += ["-force_key_frames",
                 "expr:" + "+".join("eq(n,{})".format(k) for k in kf_frames)]
@@ -908,9 +962,9 @@ def _src_sig(src):
     return {"src_mtime": st.st_mtime, "src_size": st.st_size}
 
 
-def _write_direct(ts_path, src, warns):
+def _write_direct(ts_path, src, warns, codec=""):
     meta = {"version": VERSION, "keyint": KEYINT, "src": src,
-            "checks": SOURCE_CHECKS}
+            "checks": SOURCE_CHECKS, "codec": codec}
     meta.update(_src_sig(src))
     if warns:
         meta["warn"] = warns
@@ -938,6 +992,8 @@ def _direct_cached(ts_path, src, setts):
             or meta.get("checks") != SOURCE_CHECKS
             or any(meta.get(k) != v for k, v in sig.items())):
         return None
+    if setts["codec"] != "keep" and meta.get("codec", "") != setts["codec"]:
+        return None                         # source no longer in the wanted codec
     warns = meta.get("warn") or []
     if setts["camera_grade"] and warns:
         return None
@@ -960,7 +1016,7 @@ def materialize_ts(src, ts_path, setts, warns):
 
 # ---------------------------------------------------------------- mini ------
 
-def build_mini(src, dst, info, with_tail_black):
+def build_mini(src, dst, info, with_tail_black, codec="h264"):
     """Build a 'mini' composite from a short clip: hold its first frame for
     MINI_FREEZE_S seconds, then play the clip once.
 
@@ -970,8 +1026,8 @@ def build_mini(src, dst, info, with_tail_black):
     just runs past a minute). Probe mode omits the tail — the feeder returns to
     black after the clip, which is the trailing black.
 
-    Done in one uniform libx264 encode via ffmpeg `tpad`: start_mode=clone holds
-    frame 0, stop_mode=add pads black at the end. libx264 opens on an IDR and the
+    Done in one uniform encode (X264/X265_PARAMS) via ffmpeg `tpad`: start_mode=clone holds
+    frame 0, stop_mode=add pads black at the end. The encode opens on an IDR and the
     `-g KEYINT` cadence keeps the -stream_loop wrap on a keyframe, so it loops
     seamlessly the same way a re-encoded body does.
     """
@@ -993,9 +1049,7 @@ def build_mini(src, dst, info, with_tail_black):
 
     tmp = _tmp_for(dst)
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-           "-i", src, "-vf", vf,
-           "-c:v", "libx264", "-preset", X264_PRESET,
-           "-x264-params", X264_PARAMS,
+           "-i", src, "-vf", vf] + venc_args(codec) + [
            "-pix_fmt", "yuv420p", "-an", "-f", "mpegts", tmp]
     r = _ffmpeg(cmd, out_dur if dur else 0.0)
     if r.returncode != 0:
@@ -1020,7 +1074,7 @@ def find_font():
     return None
 
 
-def build_concat_segment(src, dst, index, w, h, fps):
+def build_concat_segment(src, dst, index, w, h, fps, codec="h264"):
     """One chain segment: [first frame frozen CONCAT_FREEZE_S] + clip +
     [last frame frozen CONCAT_FREEZE_S] + [CONCAT_GAP_S black], normalised to
     w x h @ fps (letterboxed, aspect kept) with the 1-based index burned into
@@ -1042,9 +1096,7 @@ def build_concat_segment(src, dst, index, w, h, fps):
               fz=CONCAT_FREEZE_S, gap=CONCAT_GAP_S)
     tmp = _tmp_for(dst)
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-           "-i", src, "-vf", vf,
-           "-c:v", "libx264", "-preset", X264_PRESET,
-           "-x264-params", X264_PARAMS,
+           "-i", src, "-vf", vf] + venc_args(codec) + [
            "-pix_fmt", "yuv420p", "-an", "-f", "mpegts", tmp]
     dur = media_duration(src)
     r = _ffmpeg(cmd, dur + 2 * CONCAT_FREEZE_S + CONCAT_GAP_S if dur else 0.0)
@@ -1075,6 +1127,8 @@ def prepare_concat(cfg, workspace, folder, items):
     fps_s = setts["fps"] if setts["fps"] != "keep" else CONCAT_DEFAULT_FPS
     w, h = (int(v) for v in size.split("x", 1))
     fps = float(fps_s)
+    # mixed sources share one encode for the stream-copy join: keep -> h264
+    codec = enc_codec(setts, "")
     if setts["copies"] > 1 or setts["shift_frames"]:
         log("concat folder {}: copies/shift_frames ignored (one chained stream)"
             .format(folder))
@@ -1088,12 +1142,12 @@ def prepare_concat(cfg, workspace, folder, items):
             stem, i, w, h, fps_s))
         # each segment owns 1/n of the chain's progress
         _TASK.span = ((i - 1) / len(items), 1.0 / len(items))
-        if is_fresh(seg, src, setts, check_grade=False):
+        if is_fresh(seg, src, setts, check_grade=False, codec=codec):
             log("cached: {}".format(seg))
         else:
             _report_step("Building chain", "{}/{}".format(i, len(items)))
             built += 1
-            if not build_concat_segment(src, seg, i, w, h, fps):
+            if not build_concat_segment(src, seg, i, w, h, fps, codec):
                 continue                   # bad video skipped; its number stays reserved
         segs.append((i, src, seg))
     _TASK.span = (0.0, 1.0)
@@ -1156,7 +1210,7 @@ def prepare_concat(cfg, workspace, folder, items):
 
     mount = "/{}/chain".format(folder)
     if setts["probe"]:
-        return [], [(mount, chain, w, h, fps, setts["probe_idle"])]
+        return [], [(mount, chain, w, h, fps, setts["probe_idle"], codec)]
     return [(mount, chain, [])], []
 
 
@@ -1230,7 +1284,7 @@ def publish_cmd(src, url):
             "-f", "rtsp", "-rtsp_transport", "tcp", url]
 
 
-def feeder_cmd(content, url, w, h, fps, signal_paths, idle="black"):
+def feeder_cmd(content, url, w, h, fps, signal_paths, idle="black", codec="h264"):
     """Probe feeder: idle (black, or a frozen frame with idle="frame") until
     any of signal_paths is touched, then content once, repeat (one
     continuous publish session — see probe_feeder.py).
@@ -1241,6 +1295,7 @@ def feeder_cmd(content, url, w, h, fps, signal_paths, idle="black"):
            "--content", content, "--url", url,
            "--width", str(w), "--height", str(h),
            "--fps", str(fps), "--x264-params", X264_PARAMS,
+           "--x265-params", X265_PARAMS, "--codec", codec,
            "--preset", X264_PRESET, "--idle", idle]
     for sp in signal_paths:
         cmd += ["--signal-file", sp]
@@ -1253,7 +1308,7 @@ def prepare_source(cfg, workspace, src, folder, stem, mount_stem=None):
     """Prepare one source video end-to-end (transcode/remux, mini composite,
     rotation body, forward-rotated copies) and return its streams as
     (publishers [(mount, file, warns, fallback)],
-     feeders [(mount, file, w, h, fps, idle)]).
+     feeders [(mount, file, w, h, fps, idle, codec)]).
     warns lists realism issues kept in an as-is file (camera_grade=false) —
     listed under the URL banner. fallback is set when `file` is the original
     served directly: (src, ts_path, setts, warns) for materialize_ts(). Touches only this video's
@@ -1280,7 +1335,8 @@ def prepare_source(cfg, workspace, src, folder, stem, mount_stem=None):
     warns = []
     ts_path = play_path           # workspace TS; play_path becomes src when direct
     direct_warns = _direct_cached(ts_path, src, setts)
-    if is_fresh(play_path, src, setts):
+    want = setts["codec"] if setts["codec"] != "keep" else None
+    if is_fresh(play_path, src, setts, codec=want):
         log("cached: {}".format(play_path))
         # as-is artifact (camera_grade=false): its realism issues were
         # recorded in the stamp at build time — reuse them for the banner
@@ -1311,7 +1367,7 @@ def prepare_source(cfg, workspace, src, folder, stem, mount_stem=None):
                 " as-is [{}]".format(",".join(warns)) if warns else "", src))
             if warns:
                 _report_note("asis")
-            _write_direct(ts_path, src, warns)
+            _write_direct(ts_path, src, warns, info[0])
             _rm(ts_path)                    # pre-2.10 remux copy, now dead weight
             _rm(ts_path + STAMP_SUFFIX)
             play_path = src
@@ -1343,7 +1399,7 @@ def prepare_source(cfg, workspace, src, folder, stem, mount_stem=None):
     # sub-GOP shift collapses to frame 0. Instead each copy is
     # forward-rotated at prepare time: copy i = frames [k:N]+[0:k],
     # starting at frame k = i*shift. Length stays N (no loop drift). All
-    # slices come from one uniform libx264 `body` so the concat-copy join
+    # slices come from one uniform encode `body` so the concat-copy join
     # and the -stream_loop wrap are clean; the publisher just -c copy's it.
     shift = setts["shift_frames"]
     copies = setts["copies"]
@@ -1363,6 +1419,7 @@ def prepare_source(cfg, workspace, src, folder, stem, mount_stem=None):
     # probe encoder wrong-size raw frames (silent corruption), so skip the
     # stream instead of masking it.
     cinfo = None
+    codec = None        # codec of every encode derived from play_path
     if nframes or setts["probe"] or setts["mini"]:
         cinfo = ffprobe_info(play_path)
         if cinfo is None and (setts["probe"] or setts["mini"]):
@@ -1371,6 +1428,8 @@ def prepare_source(cfg, workspace, src, folder, stem, mount_stem=None):
         if cinfo is None:
             log("prepared file unreadable ({}) — copies stay unshifted".format(play_path))
             nframes = 0
+        else:
+            codec = enc_codec(setts, cinfo[0])
 
     # mini: build the frozen-frame + clip (+ black) composite once; every
     # copy streams it. Probe minis omit the black tail (the feeder returns
@@ -1379,12 +1438,12 @@ def prepare_source(cfg, workspace, src, folder, stem, mount_stem=None):
     if setts["mini"]:
         mini_content = os.path.join(
             out_dir, "{}__mini{}.ts".format(stem, "p" if setts["probe"] else ""))
-        if is_fresh(mini_content, play_path, setts):
+        if is_fresh(mini_content, play_path, setts, codec=codec):
             log("cached: {}".format(mini_content))
         else:
             _report_step("Building mini")
             if not build_mini(play_path, mini_content, cinfo,
-                              with_tail_black=not setts["probe"]):
+                              with_tail_black=not setts["probe"], codec=codec):
                 mini_content = None   # build failed -> fall back to the plain clip
 
     body = None        # uniform re-encode with forced IDRs at the cut frames
@@ -1393,11 +1452,11 @@ def prepare_source(cfg, workspace, src, folder, stem, mount_stem=None):
         cut_frames = sorted({(i * shift) % nframes for i in range(1, copies)} - {0})
         # body depends on the cut set, so key the cache by shift/copies
         body = os.path.join(out_dir, "{}__body_s{}c{}.ts".format(stem, shift, copies))
-        if is_fresh(body, play_path, setts):
+        if is_fresh(body, play_path, setts, codec=codec):
             log("cached: {}".format(body))
         else:
             _report_step("Re-encoding", "shifted copies")
-            if not _full_reencode(play_path, body, cut_frames):
+            if not _full_reencode(play_path, body, cut_frames, codec):
                 body = None   # body build failed -> copies fall back to no shift
 
     mname = mount_stem or stem
@@ -1410,7 +1469,7 @@ def prepare_source(cfg, workspace, src, folder, stem, mount_stem=None):
         if k > 0:
             fwd = os.path.join(out_dir, "{}__fwd{}.ts".format(stem, k))
             # stream-copy of the verified body -> grade inherited, no rescan
-            if is_fresh(fwd, body, setts, check_grade=False):
+            if is_fresh(fwd, body, setts, check_grade=False, codec=codec):
                 log("cached: {}".format(fwd))
                 src_file = fwd
             else:
@@ -1422,7 +1481,7 @@ def prepare_source(cfg, workspace, src, folder, stem, mount_stem=None):
             # the feeder re-encodes through its own sink, so served output
             # is always camera-grade regardless of the file's warnings
             feeders.append((mount, src_file, cinfo[1], cinfo[2], cinfo[3],
-                            setts["probe_idle"]))
+                            setts["probe_idle"], codec))
         else:
             # derived files (mini/body/fwd) are re-encoded and clean; only
             # the untouched as-is play file carries its realism warnings
@@ -1922,7 +1981,7 @@ def main():
     # multi-video sets (cached runs are quick either way). ex.map keeps the
     # results in source order, so mounts come out deterministic.
     publishers = []     # (mount, file, warns, fallback)
-    probe_feeders = []  # (mount, content_file, w, h, fps, idle)
+    probe_feeders = []  # (mount, content_file, w, h, fps, idle, codec)
     done = [0]
     done_lock = threading.Lock()
 
@@ -2049,7 +2108,7 @@ def main():
         pub_mounts.append((mount, warns))
         if fallback:
             fallbacks[mount] = fallback
-    for mount, fpath, w, h, fps, idle in probe_feeders:
+    for mount, fpath, w, h, fps, idle, codec in probe_feeders:
         mount = unique_mount(mount)
         url = "rtsp://127.0.0.1:{}{}".format(port, mount)
         # per-stream signal alongside the global one: touch workspace/start
@@ -2058,7 +2117,7 @@ def main():
         own_sig = "{}_{}".format(SIGNAL_FILE, mount[1:].replace("/", "_"))
         stream_cmds[mount] = feeder_cmd(
             fpath, url, w, h, fps,
-            [signal_path, os.path.join(workspace, own_sig)], idle)
+            [signal_path, os.path.join(workspace, own_sig)], idle, codec)
         feeder_mounts.append((mount, idle))
 
     procs = {}  # mount -> {proc, backoff, started, retry_at, bytes, bytes_ts}

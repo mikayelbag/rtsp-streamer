@@ -90,7 +90,8 @@ overrides. Key settings:
 | `copies` | `1` | N parallel streams from one file |
 | `shift_frames` | `0` | phase offset between copies — simulate out-of-phase cameras |
 | `fps` / `size` / `bitrate_kbps` | `keep` | re-encode targets (`keep` = stream as-is) |
-| `force_reencode` | `false` | always normalise to H.264, 2 s keyframes |
+| `codec` | `keep` | output codec. `keep` = the source's own: H.264/H.265 sources stream as-is, and any re-encode (fps/size/bitrate, shifted copies, mini, probe) stays in that codec; other codecs become H.264. `h264` / `h265` = force it: sources in the other codec are re-encoded. Concat chains: `keep` = H.264 |
+| `force_reencode` | `false` | always normalise (to `codec`), 2 s keyframes |
 | `camera_grade` | `false` | `true` = re-encode sources with B-frames / long GOP so streams behave exactly like real IP cameras; `false` (default) = serve them as-is — faster first run, URL shown in red in the banner with the reason underneath, mid-stream joins may glitch |
 | `probe` | `false` | black until a signal, then play once (see below) |
 | `probe_idle` | `black` | probe idle picture: `black`, or `frame` = first frame frozen until fired, last frame frozen after each pass |

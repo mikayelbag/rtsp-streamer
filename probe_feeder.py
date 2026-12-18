@@ -12,7 +12,7 @@ content or content flips back to black. That rules out swapping ffmpeg processes
 background, so it wouldn't start at its phase frame). Instead this process owns a
 single encoder and feeds it raw frames:
 
-    [raw yuv420p frames] -> ffmpeg (libx264) -> RTSP   (one session, never ends)
+    [raw yuv420p frames] -> ffmpeg (libx264|libx265) -> RTSP   (one session, never ends)
 
 It writes one frame per 1/fps tick, paced by an absolute clock:
   - idle: the same in-memory black frame (cheap to encode, constant memory);
@@ -81,7 +81,8 @@ def grow_pipe(f):
 
 
 def start_sink(args):
-    """One continuous libx264 -> RTSP encoder reading raw frames on stdin.
+    """One continuous libx264 (or libx265, --codec hevc) -> RTSP encoder
+    reading raw frames on stdin.
 
     zerolatency drops the encoder's lookahead/B-frame buffering (~13 frames
     with veryfast), so a fired probe reaches the wire right away instead of a
@@ -95,13 +96,18 @@ def start_sink(args):
     # probe streams on a big host would spawn dozens of encoder threads and
     # thrash; 4 threads encode 1080p veryfast+zerolatency comfortably in
     # realtime while keeping N feeders predictable.
-    params = args.x264_params + ":threads=4"
+    # (x265's equivalent cap is its thread pool: pools=4)
+    if args.codec == "hevc":
+        enc = ["-c:v", "libx265", "-preset", args.preset, "-tune", "zerolatency",
+               "-x265-params", args.x265_params + ":pools=4"]
+    else:
+        enc = ["-c:v", "libx264", "-preset", args.preset, "-tune", "zerolatency",
+               "-x264-params", args.x264_params + ":threads=4"]
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
            "-f", "rawvideo", "-pix_fmt", "yuv420p",
            "-s", "{}x{}".format(args.width, args.height),
-           "-r", str(args.fps), "-i", "pipe:0",
-           "-c:v", "libx264", "-preset", args.preset, "-tune", "zerolatency",
-           "-x264-params", params, "-pix_fmt", "yuv420p", "-an",
+           "-r", str(args.fps), "-i", "pipe:0"] + enc + [
+           "-pix_fmt", "yuv420p", "-an",
            "-f", "rtsp", "-rtsp_transport", "tcp", args.url]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
@@ -186,6 +192,10 @@ def main():
     ap.add_argument("--fps", type=float, required=True)
     ap.add_argument("--x264-params", required=True,
                     help="x264 param string from streamer.py (X264_PARAMS)")
+    ap.add_argument("--x265-params", default="",
+                    help="x265 param string from streamer.py (X265_PARAMS)")
+    ap.add_argument("--codec", choices=("h264", "hevc"), default="h264",
+                    help="output codec of the probe stream")
     ap.add_argument("--preset", default="veryfast")
     ap.add_argument("--idle", choices=("black", "frame"), default="black",
                     help="idle picture: black, or the content's first frame "
